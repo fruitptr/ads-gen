@@ -16,8 +16,41 @@ from asyncio import Semaphore
 import time
 from PIL import Image
 import io
+import hmac
+from urllib.parse import urlparse
 
-app = FastAPI()
+from fastapi import Header, HTTPException
+
+# No public API docs: this service is only called by the WinningHunter app.
+app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
+
+# Shared secret the app sends as X-Ads-Gen-Secret, and that we send back on
+# callbacks. Without it every batch request is refused.
+ADS_GEN_SECRET = os.getenv("ADS_GEN_SECRET", "")
+# Callbacks may only go to these hosts (comma separated).
+ALLOWED_CALLBACK_HOSTS = {
+    h.strip().lower()
+    for h in os.getenv("ALLOWED_CALLBACK_HOSTS", "app.winninghunter.com").split(",")
+    if h.strip()
+}
+MAX_TASKS_PER_BATCH = int(os.getenv("MAX_TASKS_PER_BATCH", "10"))
+
+
+def callback_headers():
+    return {"X-Ads-Gen-Secret": ADS_GEN_SECRET} if ADS_GEN_SECRET else {}
+
+
+def require_secret(provided: Optional[str]):
+    if not ADS_GEN_SECRET:
+        raise HTTPException(status_code=503, detail="ADS_GEN_SECRET is not configured")
+    if not provided or not hmac.compare_digest(provided, ADS_GEN_SECRET):
+        raise HTTPException(status_code=401, detail="Unauthorized")
+
+
+def require_allowed_callback(url: str):
+    parsed = urlparse(url)
+    if parsed.scheme != "https" or (parsed.hostname or "").lower() not in ALLOWED_CALLBACK_HOSTS:
+        raise HTTPException(status_code=400, detail="callback_url is not allowed")
 
 executor = ThreadPoolExecutor(max_workers=3)
 
@@ -169,6 +202,7 @@ async def process_task(task: Task, product_images: List[ProductImage], callback_
                 async with httpx.AsyncClient(timeout=60.0) as client:  # Set 60 seconds timeout
                     response = await client.post(
                         callback_url,
+                        headers=callback_headers(),
                         json={
                             "task_id": task.task_id,
                             "error": error_message,
@@ -188,6 +222,7 @@ async def process_task(task: Task, product_images: List[ProductImage], callback_
             async with httpx.AsyncClient(timeout=60.0) as client:  # Set 60 seconds timeout
                 response = await client.post(
                     callback_url,
+                    headers=callback_headers(),
                     json={
                         "task_id": task.task_id,
                         "result": image_base64,
@@ -203,6 +238,7 @@ async def process_task(task: Task, product_images: List[ProductImage], callback_
             async with httpx.AsyncClient(timeout=60.0) as client:
                 response = await client.post(
                     callback_url,
+                    headers=callback_headers(),
                     json={
                         "task_id": task.task_id,
                         "error": "No product images provided",
@@ -219,6 +255,7 @@ async def process_task(task: Task, product_images: List[ProductImage], callback_
             async with httpx.AsyncClient(timeout=60.0) as client:
                 response = await client.post(
                     callback_url,
+                    headers=callback_headers(),
                     json={
                         "task_id": task.task_id,
                         "error": str(e),
@@ -246,7 +283,11 @@ async def process_task(task: Task, product_images: List[ProductImage], callback_
                 print(f"Failed to delete temp file {f_path}: {cleanup_error}") # Log deletion errors
 
 @app.post("/generate-ai-ads-batch")
-async def generate_ai_ads_batch(batch: BatchRequest):
+async def generate_ai_ads_batch(batch: BatchRequest, x_ads_gen_secret: Optional[str] = Header(default=None)):
+    require_secret(x_ads_gen_secret)
+    require_allowed_callback(batch.callback_url)
+    if len(batch.tasks) > MAX_TASKS_PER_BATCH:
+        raise HTTPException(status_code=400, detail=f"At most {MAX_TASKS_PER_BATCH} tasks per batch")
     print(f"PIL available: {Image is not None}")
     tasks = []
     print("Callback URL: ", batch.callback_url)
